@@ -29,7 +29,7 @@ includes a 10-minute tutorial on a toy command.
 From a folder that holds the package files ({cmd:stata.toc}, {cmd:stmutate.pkg} and the files they list):
 
 {phang2}{cmd:. net install stmutate, from("}{it:folder or URL}{cmd:") replace}{p_end}
-{phang2}{cmd:. net get stmutate, from("}{it:folder or URL}{cmd:")}{space 6}{it:(optional: the tutorial files mutdemo.ado, test_mutdemo.do and the AI reviewer prompt, to the working directory)}{p_end}
+{phang2}{cmd:. net get stmutate, from("}{it:folder or URL}{cmd:")}{space 6}{it:(optional: the tutorial test file test_mutdemo.do and the AI reviewer prompt, to the working directory)}{p_end}
 
 {pstd}
 On Windows, Stata keeps {cmd:stmutate.jar} locked once {cmd:mutrun} has used it. Type {cmd:discard} (or restart Stata)
@@ -122,7 +122,7 @@ adopath at the start and the end and sets {cmd:r(adopath_ok)}.
 {phang2}{cmd:stmutate.jar}: the Java launcher (Java 8 bytecode; source in {cmd:jar/MutLaunch.java}){p_end}
 {phang2}{cmd:mutant_prompt.md}: a prompt for an AI reviewer that proposes {cmd:AI} mutants
 (ancillary: {cmd:net get}){p_end}
-{phang2}{cmd:mutdemo.ado}, {cmd:test_mutdemo.do}: the toy command and test file of the tutorial
+{phang2}{cmd:mutdemo.ado}: the toy command of the tutorial (installed); {cmd:test_mutdemo.do}: its test file
 (ancillary: {cmd:net get}){p_end}
 
 

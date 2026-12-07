@@ -66,10 +66,13 @@ checks that the command behaves{p_end}
 
 {pstd}
 The package comes with a toy command, {cmd:mutdemo} (the mean of a variable with a confidence interval), and its test
-file. {cmd:net get} copies both to the working directory:
+file. {cmd:net get} copies the test file to the working directory; copy the installed {cmd:mutdemo.ado} there too,
+because {cmd:mutgen} mutates files in the working directory:
 
 {phang2}{cmd:. cd "C:/temp/mutdemo"}{p_end}
 {phang2}{cmd:. net get stmutate, from("}{it:where you installed stmutate from}{cmd:")}{p_end}
+{phang2}{cmd:. findfile mutdemo.ado}{p_end}
+{phang2}{cmd:. copy "`r(fn)'" mutdemo.ado, replace}{p_end}
 {phang2}{cmd:. do test_mutdemo.do}{space 20}{it:(all 6 tests should pass)}{p_end}
 {phang2}{cmd:. mutgen mutdemo.ado, saving(mutdemo_mutants.tsv) replace}{p_end}
 {phang2}{cmd:. mutrun using mutdemo_mutants.tsv, test(test_mutdemo.do) replace}{p_end}
