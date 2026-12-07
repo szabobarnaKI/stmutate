@@ -1,0 +1,3 @@
+v 3
+d stmutate: mutation testing for Stata and Mata commands
+p stmutate Mutation testing for Stata and Mata commands (mutgen, mutrun, mutdata)
