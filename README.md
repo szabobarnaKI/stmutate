@@ -18,8 +18,8 @@ net install stmutate, from("https://raw.githubusercontent.com/szabobarnaKI/stmut
 help stmutate_guide
 ```
 
-Optional tutorial files (toy command `mutdemo`, its test file, and a prompt
-for an AI reviewer that proposes mutants), copied to the working directory:
+Optional tutorial files (the test file of the toy command `mutdemo`, and a
+prompt for an AI reviewer that proposes mutants), copied to the working directory:
 
 ```stata
 net get stmutate, from("https://raw.githubusercontent.com/szabobarnaKI/stmutate/main/")

@@ -19,10 +19,10 @@ f mutgen.ado
 f mutgen.sthlp
 f mutrun.ado
 f mutrun.sthlp
-f mutrun_wrap.do
+F mutrun_wrap.do
 f mutdata.ado
 f mutdata.sthlp
-f stmutate.jar
-a mutant_prompt.md
-a mutdemo.ado
-a test_mutdemo.do
+F stmutate.jar
+f mutdemo.ado
+f test_mutdemo.do
+f mutant_prompt.md
