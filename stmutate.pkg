@@ -12,7 +12,7 @@ d
 d Program by Barna Szabó-Söderberg, Karolinska Institutet (barna.szabo@ki.se)
 d Developed using substantial work from Claude AI (Anthropic), with human supervision.
 d Requires: Stata 16 or later (Java through javacall; Stata 16 assumed, not confirmed).
-d Distribution-Date: 20261207
+d Distribution-Date: 20261210
 f stmutate.sthlp
 f stmutate_guide.sthlp
 f mutgen.ado

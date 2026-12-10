@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.1.2  07dec2026}{...}
+{* *! version 0.1.5  10dec2026}{...}
 {title:Title}
 
 {phang}
@@ -23,7 +23,7 @@ needs that folder in {opt dirs()}.
 {synopt:{opt sav:ing(file)}}manifest to write (tab-separated); required unless {opt lintonly}{p_end}
 {synopt:{opt replace}}replace it; statuses, notes and AI rows in the old file are kept{p_end}
 {synopt:{opt dir(folder)}}folder of the source files; default the working directory{p_end}
-{synopt:{opt max(#)}}at most # generated mutants besides the coverage probes; default 150, at most 999{p_end}
+{synopt:{opt max(#)}}at most # generated mutants besides the coverage probes; default 150, at most 999; probes and mutants share ids 1-999, so # is lowered to 999 minus the probes when needed (message; {cmd:r(max_eff)}){p_end}
 {synopt:{opt seed(#)}}seed of the sampling; default 20261206{p_end}
 {synopt:{opt op:erators(list)}}only these operator groups, e.g. {cmd:operators(SMP MIS WGT COV)}{p_end}
 {synopt:{opt nocov}}no coverage probes{p_end}
@@ -51,21 +51,21 @@ Operator groups:
 
 {p2colset 5 12 14 2}{...}
 {p2col:REL}{cmd:==} {cmd:!=} {cmd:<} {cmd:<=} {cmd:>} {cmd:>=} swapped{p_end}
-{p2col:LOG}{cmd:&} and {cmd:|} (Mata: {cmd:&&} and {cmd:||}) swapped{p_end}
+{p2col:LOG}{cmd:&} and {cmd:|} (Mata: {cmd:&&} and {cmd:||}) swapped; the {cmd:|} of a Mata range subscript {cmd:[| a \ b |]} is skipped (0.1.4); a unary {cmd:&} (Mata address-of) is skipped (0.1.5){p_end}
 {p2col:NEG}a {cmd:!} removed{p_end}
-{p2col:ARI}{cmd:+}/{cmd:-} and {cmd:*}/{cmd:/} swapped{p_end}
+{p2col:ARI}{cmd:+}/{cmd:-} and {cmd:*}/{cmd:/} swapped; a {cmd:+} next to a string literal or a string function call ({cmd:strofreal(}, {cmd:substr(}, ...) is skipped, it joins strings (0.1.4); in Mata also a {cmd:+} next to a name declared {cmd:string}, a subscripted string or a call of a string function (0.1.5); in Stata lines wildcards and ranges ({cmd:egen} {cmd:rowmean(x*)}, {cmd:x1-x3}, {cmd:in 2/5}, {cmd:forvalues i = 1/3}) are no arithmetic (0.1.5){p_end}
 {p2col:CON}integers {c 177}1; 0.975, 1.96, 0.05, 1e-8 and other constants changed{p_end}
-{p2col:MIS}{cmd:& !missing()} and {cmd:& x < .} conditions removed{p_end}
-{p2col:XMS}extended missing values: {cmd:x < .} to {cmd:x != .}, {cmd:x >= .} to {cmd:x == .}, {cmd:missing(x)} to {cmd:(x == .)}{p_end}
+{p2col:MIS}{cmd:& !missing()} and {cmd:& x < .} conditions removed (with the whole {cmd:&&} in Mata, 0.1.5){p_end}
+{p2col:XMS}extended missing values: {cmd:x < .} to {cmd:x != .}, {cmd:x >= .} to {cmd:x == .}, {cmd:missing(x)} to {cmd:(x == .)} (not for a Mata string, 0.1.5){p_end}
 {p2col:SMP}{cmd:markout} lines, {cmd:if `touse'} and {cmd:esample(`touse')} removed{p_end}
 {p2col:SRT}the sort part of {cmd:bysort g (t):} removed; {cmd:_n}/{cmd:_N} and {cmd:_n-1}/{cmd:_n+1} swapped{p_end}
 {p2col:WGT}{cmd:[`weight'`exp']} removed; {cmd:fweight} to {cmd:aweight}{p_end}
 {p2col:MAC}{cmd:local x = exp} becomes {cmd:local x exp}{p_end}
 {p2col:OPT}numeric option defaults +1; {cmd:`level'} replaced by 95{p_end}
 {p2col:RET}a {cmd:return}/{cmd:ereturn} line (Mata: {cmd:st_numscalar("r(...)")} etc.) deleted{p_end}
-{p2col:ERR}{cmd:confirm}, {cmd:error}, {cmd:exit #} deleted; a {cmd:capture} prefix removed; Mata {cmd:_error()} deleted{p_end}
-{p2col:DEL}a {cmd:generate}, {cmd:replace}, {cmd:scalar}, {cmd:local x =} ... line (Mata: an assignment) deleted{p_end}
-{p2col:MAT}Mata {cmd::*} to {cmd:*}, {cmd::/} to {cmd:/}, a transpose removed, {cmd:rows()}/{cmd:cols()} and {cmd:invsym()}/{cmd:cholinv()} swapped{p_end}
+{p2col:ERR}{cmd:confirm}, {cmd:error}, {cmd:exit #} deleted; a {cmd:capture} prefix removed (not of {cmd:capture {c -(}}); Mata {cmd:_error()} deleted{p_end}
+{p2col:DEL}a {cmd:generate}, {cmd:replace}, {cmd:scalar}, {cmd:local x =} ... line (Mata: an assignment) deleted; never a Mata statement that spans lines or the body of a bare {cmd:if}/{cmd:else}/{cmd:for}/{cmd:while} line, nor in a {cmd:#delimit ;} block (0.1.5){p_end}
+{p2col:MAT}Mata {cmd::*} to {cmd:*}, {cmd::/} to {cmd:/}, a transpose removed (not before a name, {cmd:X'X}; 0.1.5), {cmd:rows()}/{cmd:cols()} and {cmd:invsym()}/{cmd:cholinv()} swapped{p_end}
 {p2col:VAR}{cmd:sqrt()} removed (a variance used as a standard error){p_end}
 {p2col:COV}{cmd:exit 9999} (Mata: {cmd:_error(9999)}) inserted at the start of a block: a coverage probe{p_end}
 {p2colreset}{...}
@@ -133,6 +133,7 @@ column) are remembered by {cmd:mutrun}'s kill history; see {help mutrun}.
 {p2col:{cmd:r(n_lint)}}lint findings in the source files{p_end}
 {p2col:{cmd:r(n_testlint)}}lint findings in the test file{p_end}
 {p2col:{cmd:r(n_equiv)}}rule rows (known equivalent or tolerated; not sampled){p_end}
+{p2col:{cmd:r(max_eff)}}max() as used (lowered when the COV probes need ids){p_end}
 {p2col:{cmd:r(n_files)}}source files read{p_end}
 {p2col:{cmd:r(saving)}}manifest{p_end}
 {p2colreset}{...}

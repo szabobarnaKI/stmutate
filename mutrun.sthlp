@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.1.6  07dec2026}{...}
+{* *! version 0.1.12  10dec2026}{...}
 {title:Title}
 
 {phang}
@@ -34,6 +34,7 @@
 {synopt:{opt mlib(name)}}rebuild Mata library l{it:name}.mlib from {cmd:matafiles()} in each run (experimental){p_end}
 {synopt:{opt mata:files(list)}}the .mata files of that library, relative to {cmd:dir()}{p_end}
 {synopt:{opt proc:essors(#)}}cores per batch Stata (Stata/MP); default 1, so {opt jobs(#)} Statas use # cores; 0 keeps Stata's default{p_end}
+{synopt:{opt cpu:log(file|none)}}CPU log (tab-separated): one row per job 1 to 1.5 seconds after its start, and one per change of the job count; default {it:results}{cmd:_cpu.tsv} next to the results file; {cmd:none} = off; see {it:CPU log}{p_end}
 {synopt:{opt poll(#)}}milliseconds between checks on running jobs; default 500{p_end}
 {synopt:{opt nohide}}Windows: show the taskbar icon of the batch Statas. By default they start with the {cmd:/i} switch, which hides it; if a Stata does not accept {cmd:/i}, {cmd:mutrun} continues without it{p_end}
 {synopt:{opt keep}}keep the temporary folder (for diagnosis){p_end}
@@ -62,7 +63,8 @@ folders from the adopath again, and writes its result.
 Results per mutant: {cmd:killed-assert} (a test failed with rc 9),
 {cmd:killed-error} (a test failed with another return code),
 {cmd:killed-unknown} (failed tests but no return codes in {cmd:$MUT_RCS}),
-{cmd:killed-timeout}, {cmd:survived}, {cmd:stillborn} (does not load),
+{cmd:killed-timeout} (ran longer than the time limit, also when run alone), {cmd:survived},
+{cmd:stillborn} (does not load),
 {cmd:badpatch} (the manifest no longer matches the source: rerun
 {cmd:mutgen}), {cmd:noresult} (Stata did not start or did not finish). Coverage
 probes are {cmd:reached} or {cmd:unreached}.
@@ -70,6 +72,12 @@ probes are {cmd:reached} or {cmd:unreached}.
 {pstd}
 Mutation score = killed / (killed + survived), without coverage probes,
 stillborn and not-applied mutants. Assertion share = killed-assert / killed.
+
+{pstd}
+A mutant that runs longer than the time limit is not counted as killed at once: when other programs use the
+computer, a harmless mutant can be too slow. Each such mutant is run once more at the end, alone (one batch Stata),
+with the same limit. If it again runs too long it stays {cmd:killed-timeout}; otherwise the result of the second
+run counts (killed, or survived). {cmd:r(timeout_rerun)} and {cmd:r(timeout_unconfirmed)} give the numbers.
 
 {pstd}
 Break, or an error, stops the running batch Statas, deletes the temporary
@@ -80,13 +88,48 @@ adopath during the run.
 With {cmd:jobs(auto)}, mutrun watches the CPU load while the mutants run:
 at each finished mutant it takes the load of the whole computer, smoothed
 over about 15 seconds, minus the share of its own batch Statas. That is the
-load of your other programs. Above 25% it stops one batch Stata from being
-restarted (at least 1 stays), so editors and streaming stay responsive;
-below 10% it adds one back, up to {opt maxjobs()} (default: the start
-value). The number changes at most once per {opt window()} seconds (default
+load of your other programs. Above 40% on two decisions in a row (since 0.1.9;
+before, 25%) it stops one batch Stata from being
+restarted (at least 1 stays; 2 on 8+ logical processors), so editors and streaming stay responsive;
+it adds one back when the expected total load stays at or below 85% (since 0.1.10): the load of other
+programs plus (jobs + 1) times the smoothed CPU share of one batch Stata, and the other programs are
+below 35%. The cap is {opt maxjobs()} (default: the number of logical processors, so the start value can be exceeded;
+before 0.1.10 the default cap was the start value). The number changes at most once per {opt window()} seconds (default
 20). The log shows each change, and a table at the end gives the rate at
 each jobs level. Without a CPU-load reading (some Java versions) the number
-stays at its start value.
+stays at its start value. Since 0.1.7 the share of the batch Statas is
+smoothed the same way as the load (before, the load of a job that had just
+ended still counted as other programs). Since 0.1.8 the batch share is
+measured per process where Java 9 or later reports process CPU time (Stata
+17 and later); on Java 8 (Stata 16) the estimate is used.
+Since 0.1.9 mutrun's own Stata counts as yours, not as other programs. 0.1.11: the expected load uses the highest
+other-programs load and per-job share seen since the last decision (the smoothed values lag behind a rising load).
+
+{pstd}
+{it:Why 85%, and how many jobs.} On a 15 W laptop with 12 logical processors (stpaf survivors, 10 Dec 2026) 1, 2, 3, 4,
+5, 6 and 8 jobs gave 1.5, 3.1, 3.9, 4.9, 5.4, 6.1 and 7.0 mutants per minute at 16%, 28%, 38%, 47%, 54%, 67% and 84%
+system load, with the time per mutant rising from 40 s to 62 s. About 20% of the load comes from processes that cannot
+be read (system and security services) and is present with no job running.
+
+{pstd}
+{it:CPU log} (0.1.7). Columns: {cmd:event} ({cmd:start} = a job about 1 s
+after its start, {cmd:jobs} = a change of the job count), {cmd:job},
+{cmd:what} (operator file:line, or the change), {cmd:t} (seconds since the
+first check), {cmd:age} (seconds since that job started), {cmd:jobs}
+(target), {cmd:nrun} (batch Statas running), {cmd:cpu} (system load 0-1 at
+that check, all programs; -1 = not reported), {cmd:cpu_smooth},
+{cmd:batch} (share of the logical processors used by the batch Statas),
+{cmd:batch_smooth}, {cmd:other} (cpu_smooth - batch_smooth: what
+{cmd:jobs(auto)} acts on), {cmd:src} (0.1.8: {cmd:meas} = {cmd:batch} is the
+measured CPU time of the batch Statas' processes since the previous check;
+{cmd:est} = estimated as nrun x processors / logical processors). 0.1.10: {cmd:expected} (before
+{cmd:src}) = expected total load with one more job. 0.1.9: last column {cmd:top_other_procs} = the three busiest
+processes outside the batch ({it:name}={it:share of all logical processors}), refreshed about every 5 s.
+Also (0.1.7): {cmd:end} = a job has finished ({cmd:what} = its status,
+{cmd:age} = its seconds), and {cmd:tick} = a check every 5 seconds
+({cmd:what} = {cmd:queue} {it:n} mutants still waiting, or {cmd:tail} = none
+waiting, the last jobs finish); from {cmd:nrun} against {cmd:jobs} the idle
+slots can be read.
 
 {pstd}
 While the run lasts, each result is also written to
@@ -168,7 +211,8 @@ and note columns, no fails column) adds its verdicts without a run.
 {p2col:{cmd:r(score_notimeout)}}mutation score without the timed-out mutants (a timeout is not a confirmed kill){p_end}
 {p2col:{cmd:r(assert_share)}}percent of kills from a failed assertion{p_end}
 {p2col:{cmd:r(killed)}}killed (all kinds){p_end}
-{p2col:{cmd:r(killed_assert)}, {cmd:r(killed_error)}, {cmd:r(killed_unknown)}, {cmd:r(killed_timeout)}}by kind{p_end}
+{p2col:{cmd:r(killed_assert)}, {cmd:r(killed_error)}, {cmd:r(killed_unknown)}, {cmd:r(killed_timeout)}}by kind; timeouts are the confirmed ones{p_end}
+{p2col:{cmd:r(timeout_rerun)}, {cmd:r(timeout_unconfirmed)}}mutants that hit the time limit and were rerun alone; of those, the ones that finished within the limit{p_end}
 {p2col:{cmd:r(survived)}}survived{p_end}
 {p2col:{cmd:r(stillborn)}, {cmd:r(badpatch)}, {cmd:r(noresult)}}not counted in the score{p_end}
 {p2col:{cmd:r(skipped)}}rows not run because of their status{p_end}
@@ -177,7 +221,7 @@ and note columns, no fails column) adds its verdicts without a run.
 {p2col:{cmd:r(adopath_ok)}}1 if the adopath is the same as at the start{p_end}
 {p2col:{cmd:r(hidden)}}1 if the batch Statas ran with their taskbar icon hidden ({cmd:/i}){p_end}
 {p2col:{cmd:r(survivors)}, {cmd:r(unreached)}}ids{p_end}
-{p2col:{cmd:r(saving)}, {cmd:r(manifest)}}files{p_end}
+{p2col:{cmd:r(saving)}, {cmd:r(manifest)}, {cmd:r(cpulog)}}files{p_end}
 {p2col:{cmd:r(hist_known)}, {cmd:r(hist_similar)}, {cmd:r(hist_rateonly)}}with {opt history()}: mutants whose order came from their own key, from similar mutants, from the kill rate only{p_end}
 {p2col:{cmd:r(hist_ordered)}, {cmd:r(hist_hit)}}killed mutants with an order; of those, killed by the first test of the order{p_end}
 {p2col:{cmd:r(hist_learned)}, {cmd:r(hist_skipped)}, {cmd:r(hist_rows)}}with {opt learn()}: killed mutants added, skipped, rows in the history{p_end}

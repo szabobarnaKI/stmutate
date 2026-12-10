@@ -1,4 +1,4 @@
-*! version 0.1.1  06dec2026
+*! version 0.1.5  10dec2026
 *! mutgen: write a mutation manifest for the source files of a Stata/Mata
 *!         command; optionally (lint16, lintonly) lint them for features
 *!         newer than Stata 16 (stmutate itself must run on Stata 16; the
@@ -12,7 +12,7 @@ program define mutgen, rclass
         SEED(integer 20261206) OPerators(string) STATS(string) noCOV       ///
         LINTonly LINT16 LINTfile(string) TESTlint(string) noEQuiv ]
 
-    di as txt "mutgen 0.1.2 (stmutate)"
+    di as txt "mutgen 0.1.5 (stmutate)"
     * Stata 16 lint of the source files only on request (lint16 or lintonly)
     local mg_l16 = ("`lint16'`lintonly'" != "")
 
@@ -77,6 +77,7 @@ program define mutgen, rclass
     return scalar n_lint    = `mgo_nlint'
     return scalar n_testlint = `mgo_ntlint'
     return scalar n_equiv   = `mgo_nequiv'
+    return scalar max_eff   = `mgo_maxeff'
     return local  saving `"`saving'"'
 end
 
@@ -315,6 +316,196 @@ string scalar _mg_prevnb(string scalar s, string scalar M, real scalar p)
     return("")
 }
 
+// 0.1.4 (R2): 1 if the + at p joins strings: a string literal (mask "s") is the
+// previous or the next non-blank item, or a string function call follows
+real scalar _mg_strplus(string scalar s, string scalar M, real scalar p)
+{
+    real scalar i, n
+
+    n = strlen(s)
+    for (i=p-1; i>=1; i--) {
+        if (substr(M, i, 1) == "x") continue
+        if (substr(s, i, 1) == " " && substr(M, i, 1) == "c") continue
+        if (substr(M, i, 1) == "s" && substr(s, i, 1) != " ") return(1)
+        break
+    }
+    for (i=p+1; i<=n; i++) {
+        if (substr(M, i, 1) == "x") continue
+        if (substr(s, i, 1) == " " && substr(M, i, 1) == "c") continue
+        if (substr(M, i, 1) == "s") return(1)
+        break
+    }
+    if (i <= n) {
+        if (ustrregexm(substr(s, i, .), "^(strofreal|strtrim|strlower|strupper|strproper|substr|subinstr|sprintf|ustrlower|ustrupper|usubstr|invtokens|st_local|st_global|st_sdata|st_strscalar|char|string)[ ]*[(]")) return(1)
+    }
+    return(0)
+}
+
+// ---- 0.1.5 (R4 stillborn audit) helpers ------------------------------------------
+// string-returning functions (a + next to one joins strings)
+real scalar _mg_isstrfn(string scalar nm)
+{
+    return(ustrregexm(nm, "^(strofreal|strtrim|strlower|strupper|strproper|substr|subinstr|sprintf|ustrlower|ustrupper|usubstr|invtokens|st_local|st_global|st_sdata|st_strscalar|char|string|tokens|strreverse|stritrim|strltrim|strrtrim|ustrtrim|regexr|ustrregexra|strtoname|pathjoin|pathbasename|pathsuffix|pathrmsuffix|st_tempname|st_tempfilename|st_dir|st_varname|st_varlabel)" + char(36)))
+}
+
+// names declared string (scalar, vector, matrix ...) on a Mata declaration line, appended to sset (" a b ")
+string scalar _mg_strdecl(string scalar code, string scalar sset)
+{
+    string scalar rest, m, nm
+    real scalar p
+
+    rest = code
+    while (ustrregexm(rest, "\bstring\s+(scalar|vector|rowvector|colvector|matrix)\s+([A-Za-z_][A-Za-z0-9_]*\b(?!\s*\()(\s*,\s*(?!(real|string|numeric|complex|pointer|transmorphic|void|struct)\b)[A-Za-z_][A-Za-z0-9_]*\b(?!\s*\())*)")) {
+        m = ustrregexs(0)
+        nm = ustrregexs(2)
+        nm = subinstr(nm, ",", " ", .)
+        while (strpos(nm, "  ")) nm = subinstr(nm, "  ", " ", .)
+        sset = sset + strtrim(nm) + " "
+        p = strpos(rest, m)
+        if (p == 0) break
+        rest = substr(rest, p + strlen(m), .)
+    }
+    return(sset)
+}
+
+// 1 if the operand that ends at position e of s is a string (declared name, string function call,
+// subscripted string, or a parenthesis that holds a declared string name)
+real scalar _mg_strleft(string scalar s, string scalar M, real scalar e, string scalar sset, string scalar fset)
+{
+    real scalar b, q, d, r, i
+    string scalar c, open, nm, ch
+
+    if (e < 1) return(0)
+    c = substr(s, e, 1)
+    if (_mg_isword(c)) {
+        b = e
+        while (b > 1 && _mg_isword(substr(s, b - 1, 1)) && substr(M, b - 1, 1) == "c") b--
+        nm = substr(s, b, e - b + 1)
+        return(strpos(sset, " " + nm + " ") > 0)
+    }
+    if (c != ")" && c != "]") return(0)
+    open = (c == ")" ? "(" : "[")
+    d = 0
+    for (q=e; q>=1; q--) {
+        if (substr(M, q, 1) != "c") continue
+        ch = substr(s, q, 1)
+        if (ch == c) d++
+        else if (ch == open) {
+            d--
+            if (d == 0) break
+        }
+    }
+    if (q < 1) return(0)
+    r = q - 1
+    while (r >= 1 && substr(s, r, 1) == " ") r--
+    if (r >= 1 && _mg_isword(substr(s, r, 1))) {
+        b = r
+        while (b > 1 && _mg_isword(substr(s, b - 1, 1))) b--
+        nm = substr(s, b, r - b + 1)
+        if (c == "]") return(strpos(sset, " " + nm + " ") > 0)
+        return(_mg_isstrfn(nm) | strpos(fset, " " + nm + " ") > 0)
+    }
+    if (c == "]" && r >= 1 && (substr(s, r, 1) == ")" || substr(s, r, 1) == "]")) return(_mg_strleft(s, M, r, sset, fset))
+    if (c == ")") {
+        // a grouping parenthesis: a declared string name inside
+        for (i=q+1; i<e; i++) {
+            if (substr(M, i, 1) == "c" && _mg_isword(substr(s, i, 1)) && !_mg_isword(substr(s, i - 1, 1))) {
+                b = i
+                while (b < e && _mg_isword(substr(s, b + 1, 1))) b++
+                if (strpos(sset, " " + substr(s, i, b - i + 1) + " ")) return(1)
+                i = b
+            }
+        }
+    }
+    return(0)
+}
+
+// 1 if the + at p of a Mata line joins strings by declared types: left or right operand
+real scalar _mg_strtyped(string scalar s, string scalar M, real scalar p, string scalar sset, string scalar fset)
+{
+    real scalar i, n, e, b, d
+    string scalar nm, ch
+
+    n = strlen(s)
+    e = p - 1
+    while (e >= 1 && (substr(s, e, 1) == " " || substr(M, e, 1) == "x")) e--
+    if (_mg_strleft(s, M, e, sset, fset)) return(1)
+    i = p + 1
+    while (i <= n && substr(s, i, 1) == " ") i++
+    if (i > n) return(0)
+    ch = substr(s, i, 1)
+    if (_mg_isword(ch) && substr(M, i, 1) == "c") {
+        b = i
+        while (b < n && _mg_isword(substr(s, b + 1, 1))) b++
+        nm = substr(s, i, b - i + 1)
+        e = b + 1
+        while (e <= n && substr(s, e, 1) == " ") e++
+        if (e <= n && substr(s, e, 1) == "(") return(_mg_isstrfn(nm) | strpos(fset, " " + nm + " ") > 0)
+        return(strpos(sset, " " + nm + " ") > 0)
+    }
+    if (ch == "(") {
+        d = 0
+        for (e=i; e<=n; e++) {
+            if (substr(M, e, 1) != "c") continue
+            if (substr(s, e, 1) == "(") d++
+            if (substr(s, e, 1) == ")") {
+                d--
+                if (d == 0) break
+            }
+        }
+        for (b=i+1; b<e; b++) {
+            if (substr(M, b, 1) == "c" && _mg_isword(substr(s, b, 1)) && !_mg_isword(substr(s, b - 1, 1))) {
+                d = b
+                while (d < e && _mg_isword(substr(s, d + 1, 1))) d++
+                if (strpos(sset, " " + substr(s, b, d - b + 1) + " ")) return(1)
+                b = d
+            }
+        }
+    }
+    return(0)
+}
+
+// 1 if an arithmetic character of a Stata line is no operator: a wildcard (x*), a varlist range or
+// wildcard inside egen row...(), a numlist/in range (in 2/5, forv i = 1/3)
+real scalar _mg_statanoari(string scalar code, string scalar cw, real scalar p)
+{
+    string scalar ch, nx, pv
+
+    ch = substr(code, p, 1)
+    if (cw == "egen" && ustrregexm(code, "=\s*(row[a-z]+|anycount|anymatch|anyvalue)\s*\(")) return(1)
+    if (ch == "/") {
+        if (ustrregexm(cw, "^forv")) return(1)
+        if (ustrregexm(substr(code, 1, p - 1), "(^|\s)in\s+[^ ]+\s*" + char(36))) return(1)
+    }
+    if (ch == "*") {
+        pv = substr(code, p - 1, 1)
+        nx = substr(code, p + 1, 1)
+        if ((_mg_isword(pv) || pv == "?") && (nx == " " || nx == ")" || nx == "," || nx == "")) return(1)
+    }
+    return(0)
+}
+
+// 1 if a Mata code line is a bare control header (if (..), else, else if (..), for (..), while (..)),
+// i.e. its body is the next line
+real scalar _mg_ctlhdr(string scalar tc)
+{
+    real scalar p, d, i, n
+
+    n = strlen(tc)
+    if (ustrregexm(tc, "^(\}\s*)?else" + char(36))) return(1)
+    if (!ustrregexm(tc, "^(\}\s*)?(else\s+)?(if|for|while)\s*\(")) return(0)
+    p = strpos(tc, "(")
+    d = 0
+    for (i=p; i<=n; i++) {
+        if (substr(tc, i, 1) == "(") d++
+        if (substr(tc, i, 1) == ")") {
+            d--
+            if (d == 0) break
+        }
+    }
+    return(i >= n)
+}
+
 string scalar _mg_nextnb(string scalar s, real scalar p)
 {
     real scalar i
@@ -373,7 +564,7 @@ string rowvector _mg_numvar(string scalar t)
 
 real scalar _mg_isdecl(string scalar code)
 {
-    return(ustrregexm(code, "^\s*(real|string|numeric|transmorphic|pointer|struct|class|scalar|matrix|vector|rowvector|colvector|external|static|final|void)\b"))
+    return(ustrregexm(code, "^\s*(real|string|numeric|complex|transmorphic|pointer|struct|class|scalar|matrix|vector|rowvector|colvector|external|static|final|void)\b"))
 }
 
 // scan one source file: candidates into C, lint into W
@@ -385,6 +576,8 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
     string rowvector nv
     real scalar isMata, mm, inprog, skipblk, bc, fdepth, covnext, prevcont, skipnext
     real scalar ln, n, p, zs, w, k, active, infunc, j, capp, opens, closes, v, len
+    real scalar delim, pdepth, pstart, pend, po, pc, prevop, prevhdr, mskip
+    string scalar sset, fset
 
     B = _mg_B()
     A = _mg_A()
@@ -399,6 +592,12 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
     covnext = 0
     prevcont = 0
     skipnext = 0
+    delim = 0
+    pdepth = 0
+    prevop = 0
+    prevhdr = 0
+    sset = " "
+    fset = " "
     tou = "touse"
     for (ln=1; ln<=rows(L); ln++) {
         s = L[ln]
@@ -413,6 +612,14 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
             continue
         }
         if (bc == 0) {
+            if (!mm && ustrregexm(t, "^#delimit\s+;")) {
+                delim = 1
+                continue
+            }
+            if (!mm && ustrregexm(t, "^#delimit\s+cr")) {
+                delim = 0
+                continue
+            }
             if (ustrregexm(t, "^java\s*:?\s*" + char(36))) {
                 if (st_local("mg_l16") == "1") _mg_lint(W, f, ln, "embedded java: block needs Stata 17; for Stata 16 call a jar through javacall")
                 skipblk = 1
@@ -480,17 +687,33 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
         active = (mm ? infunc : inprog)
         opens = 0
         closes = 0
+        po = 0
+        pc = 0
         for (p=1; p<=n; p++) {
             if (substr(M, p, 1) != "c") continue
             if (substr(s, p, 1) == "{") opens++
             if (substr(s, p, 1) == "}") closes++
+            if (substr(s, p, 1) == "(" || substr(s, p, 1) == "[") po++
+            if (substr(s, p, 1) == ")" || substr(s, p, 1) == "]") pc++
+        }
+        // 0.1.5: a Mata statement that spans lines (open parenthesis, trailing operator) or the body of a
+        // bare if/else/for/while line must not be deleted alone
+        pstart = pdepth
+        pend = max((0, pdepth + po - pc))
+        pdepth = (mm ? pend : 0)
+        mskip = (mm & (pstart > 0 | pend > 0 | prevop | prevhdr | (tc != "" & ustrregexm(tc, "[-+*/,&|=<>:^" + char(92) + char(92) + "]" + char(36)))))
+        // string names by declaration (Mata): a function header resets the variables
+        if (mm && tc != "" && _mg_isdecl(code)) {
+            if (fdepth == 0 && ustrregexm(code, "^\s*string\s+(scalar|vector|rowvector|colvector|matrix)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")) fset = fset + ustrregexs(2) + " "
+            if (fdepth == 0 && ustrregexm(code, "[A-Za-z_][A-Za-z0-9_]*\s*\(")) sset = " "
+            sset = _mg_strdecl(code, sset)
         }
 
         if (active && tc != "") {
             // ---- COV probe before the first statement of a block ------------
             if (covnext) {
                 if (substr(tc, 1, 1) == "}" || substr(tc, 1, 4) == "else") covnext = 0
-                else if (!(mm && _mg_isdecl(code)) && !prevcont) {
+                else if (!(mm && _mg_isdecl(code)) && !prevcont && !delim) {
                     ind = substr(s, 1, strlen(s) - strlen(strltrim(s)))
                     probe = (mm ? "_error(9999)" : "exit 9999")
                     _mg_add(C, f, ln, 0, 0, "COV", "", ind + probe)
@@ -502,7 +725,7 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
             if (!mm) {
                 if (cw == "marksample" && ustrregexm(code, "marksample\s+([A-Za-z_][A-Za-z0-9_]*)")) tou = ustrregexs(1)
                 // DEL
-                if (!capp && opens == 0 && closes == 0 && !prevcont && !_mg_endscont(s)) {
+                if (!capp && opens == 0 && closes == 0 && !prevcont && !_mg_endscont(s) && !delim) {
                     if (anyof(("generate", "gen", "g", "replace", "egen", "drop", "keep", "scalar", "matrix", "mat"), cw) ||
                         (anyof(("local", "loc", "global", "gl"), cw) && ustrregexm(code, "^\s*(local|loc|global|gl)\s+[A-Za-z_][A-Za-z0-9_]*\s*=[^=]"))) {
                         _mg_add(C, f, ln, 1, n, "DEL", s, "")
@@ -516,7 +739,7 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
                     if (cw == "markout") _mg_add(C, f, ln, 1, n, "SMP", s, "")
                 }
                 // ERR: drop a capture prefix
-                if (capp && !ustrregexm(code, "^\s*(cap|capture)\s+(noisily\s+|noi\s+)?(program|log|file|mata|window|erase|rm|which|findfile|confirm)\b")) {
+                if (capp && !delim && substr(strrtrim(tc), -1, 1) != "{" && !ustrregexm(code, "^\s*(cap|capture)\s+(noisily\s+|noi\s+)?(program|log|file|mata|window|erase|rm|which|findfile|confirm)\b")) {
                     if (ustrregexm(s, "^\s*(capture|cap)\s+")) {
                         mt = ustrregexs(0)
                         w = strlen(mt) - strlen(strltrim(mt)) + 1
@@ -581,7 +804,7 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
             }
             else {
                 // Mata line operators
-                if (!_mg_isdecl(code) && opens == 0 && closes == 0 && !prevcont) {
+                if (!_mg_isdecl(code) && opens == 0 && closes == 0 && !prevcont && !mskip) {
                     if (ustrregexm(code, "^\s*[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\s*(=|\+=|-=|\*=)[^=]") &&
                         !ustrregexm(code, "^\s*(for|if|while|return|else)\b")) {
                         _mg_add(C, f, ln, 1, n, "DEL", s, "")
@@ -595,19 +818,19 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
                 }
             }
             // MIS (both modes)
-            pat = "&\s*!\s*(missing|mi)\([^()]*\)"
+            pat = "(?<!&)&&?\s*!\s*(missing|mi)\([^()]*\)"
             if (ustrregexm(s, pat)) {
                 mt = ustrregexs(0)
                 p = strpos(s, mt)
                 if (p > 0 && substr(M, p, 1) == "c") _mg_add(C, f, ln, p, strlen(mt), "MIS", mt, "")
             }
-            pat = "!\s*(missing|mi)\([^()]*\)\s*&"
+            pat = "!\s*(missing|mi)\([^()]*\)\s*&&?"
             if (ustrregexm(s, pat)) {
                 mt = ustrregexs(0)
                 p = strpos(s, mt)
                 if (p > 0 && substr(M, p, 1) == "c") _mg_add(C, f, ln, p, strlen(mt), "MIS", mt, "")
             }
-            pat = "&\s*(" + B + ")?[A-Za-z_][A-Za-z0-9_]*(" + A + ")?\s*<\s*\.(?![0-9a-z])"
+            pat = "(?<!&)&&?\s*(" + B + ")?[A-Za-z_][A-Za-z0-9_]*(" + A + ")?\s*<\s*\.(?![0-9a-z])"
             if (ustrregexm(s, pat)) {
                 mt = ustrregexs(0)
                 p = strpos(s, mt)
@@ -633,8 +856,12 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
             pat = "(?<![A-Za-z0-9_])(missing|mi)\(\s*([^(),]+?)\s*\)"
             if (ustrregexm(s, pat)) {
                 mt = ustrregexs(0)
+                nx = ustrregexs(2)
                 p = strpos(s, mt)
-                if (p > 0 && substr(M, p, 1) == "c") _mg_add(C, f, ln, p, strlen(mt), "XMS", mt, "(" + ustrregexs(2) + " == .)")
+                if (ustrregexm(nx, "^[A-Za-z_][A-Za-z0-9_]*")) pv = ustrregexs(0)
+                else pv = ""
+                // 0.1.5: missing(u) of a declared string u would become u == . (type mismatch)
+                if (p > 0 && substr(M, p, 1) == "c" && !(mm && pv != "" && strpos(sset, " " + pv + " "))) _mg_add(C, f, ln, p, strlen(mt), "XMS", mt, "(" + nx + " == .)")
             }
 
             // ---- token operators in the expression zone ---------------------
@@ -689,12 +916,18 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
                 }
                 // logical
                 if (c2 == "&&" || c2 == "||") {
-                    if (mm) _mg_add(C, f, ln, p, 2, "LOG", c2, (c2 == "&&" ? "||" : "&&"))
+                    if (mm && _mg_operand(_mg_prevnb(s, M, p))) _mg_add(C, f, ln, p, 2, "LOG", c2, (c2 == "&&" ? "||" : "&&"))
                     p = p + 2
                     continue
                 }
                 if (ch == "&" || ch == "|") {
-                    _mg_add(C, f, ln, p, 1, "LOG", ch, (ch == "&" ? "|" : "&"))
+                    // 0.1.4 (R1): the | of a Mata range subscript [| a \ b |] is no operator
+                    if (mm && ch == "|" && (_mg_prevnb(s, M, p) == "[" || _mg_nextnb(s, p + 1) == "]")) {
+                        p++
+                        continue
+                    }
+                    // 0.1.5: a unary & (Mata address-of) has no operand before it
+                    if (_mg_operand(_mg_prevnb(s, M, p))) _mg_add(C, f, ln, p, 1, "LOG", ch, (ch == "&" ? "|" : "&"))
                     p++
                     continue
                 }
@@ -711,7 +944,9 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
                     continue
                 }
                 if (mm && ch == A && (_mg_isword(pv) || pv == ")" || pv == "]")) {
-                    _mg_add(C, f, ln, p, 1, "MAT", A, "")
+                    // 0.1.5: dropping the transpose sign of X-prime-X would glue two names
+                    nx = substr(s, p + 1, 1)
+                    if (!_mg_isword(nx) && nx != "(" && nx != B) _mg_add(C, f, ln, p, 1, "MAT", A, "")
                     p++
                     continue
                 }
@@ -728,11 +963,15 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
                     continue
                 }
                 // arithmetic
+                if (!mm && (ch == "+" || ch == "-" || ch == "*" || ch == "/") && _mg_statanoari(code, cw, p)) {
+                    p++
+                    continue
+                }
                 if (ch == "+" || ch == "-") {
                     nx = substr(s, p + 1, 1)
                     pv = _mg_prevnb(s, M, p)
                     if (nx != "+" && nx != "-" && nx != "=" && nx != ">" && substr(s, p - 1, 1) != ch && _mg_operand(pv)) {
-                        if (!(ustrregexm(substr(s, 1, p - 1), "[0-9.][eE]" + char(36)))) {
+                        if (!(ustrregexm(substr(s, 1, p - 1), "[0-9.][eE]" + char(36))) && !(ch == "+" && (_mg_strplus(s, M, p) || (mm && _mg_strtyped(s, M, p, sset, fset))))) {
                             _mg_add(C, f, ln, p, 1, "ARI", ch, (ch == "+" ? "-" : "+"))
                         }
                     }
@@ -816,7 +1055,11 @@ void _mg_scanfile(string scalar f, string scalar path, string matrix C,
         else if (inprog && tc != "") {
             if (substr(strrtrim(tc), -1, 1) == "{" && !capp) covnext = 1
         }
-        if (tc != "") prevcont = _mg_endscont(s)
+        if (tc != "") {
+            prevcont = _mg_endscont(s)
+            prevop = (mm & ustrregexm(tc, "[-+*/,&|=<>:^" + char(92) + char(92) + "]" + char(36)))
+            prevhdr = (mm ? _mg_ctlhdr(tc) : 0)
+        }
     }
 }
 
@@ -1210,6 +1453,7 @@ void _mg_run()
     st_local("mgo_ncand", strofreal(rows(C)))
     st_local("mgo_n", "0")
     st_local("mgo_ncov", "0")
+    st_local("mgo_maxeff", st_local("max"))
     st_local("mgo_nai", "0")
     st_local("mgo_nequiv", "0")
     if (st_local("lintonly") != "") return
@@ -1239,15 +1483,30 @@ void _mg_run()
         RE = RE[o]
     }
     nmax = strtoreal(st_local("max"))
-    if (rows(C)) {
-        sel = _mg_sample(C, nmax, strtoreal(st_local("seed")), statspath)
-        S = C[sel, .]
-    }
-    else S = J(0, 7, "")
-    if (rows(S) > 999) {
-        // COV probes beyond the id range: keep the first ones
+    // ids 1-999 hold the COV probes and the sample together (M1, stpaf
+    // 2026-12-08: before 0.1.3 the rows were cut at 999 in file order, so the
+    // end of the source got no mutants and no message). max() counts the
+    // mutants besides the probes, so it is lowered to what is left of 999.
+    ncov = (rows(C) ? sum(C[., 5] :== "COV") : 0)
+    if (ncov >= 999) {
+        S = select(C, C[., 5] :== "COV")
+        printf("{err}%g COV probes do not fit in ids 1-999: only the first 999 are kept (up to %s line %s) and no other mutants are generated;{txt}\n", ncov, S[999, 1], S[999, 2])
+        printf("{err}run the probes in parts (operators(COV) on fewer files) and the mutants apart (nocov){txt}\n")
         S = S[|1, 1 \ 999, 7|]
+        nmax = 0
     }
+    else {
+        if (nmax > 999 - ncov) {
+            printf("{txt}(max() lowered from %g to %g: %g COV probes take ids 1-999 too; nocov frees them)\n", nmax, 999 - ncov, ncov)
+            nmax = 999 - ncov
+        }
+        if (rows(C)) {
+            sel = _mg_sample(C, nmax, strtoreal(st_local("seed")), statspath)
+            S = C[sel, .]
+        }
+        else S = J(0, 7, "")
+    }
+    st_local("mgo_maxeff", strofreal(nmax))
     if (rows(S)) {
         o = order((S[., 1], strofreal(strtoreal(S[., 2]), "%12.0f"), strofreal(strtoreal(S[., 3]), "%12.0f")), (1, 2, 3))
         S = S[o, .]
@@ -1294,7 +1553,7 @@ void _mg_run()
     }
 
     // ---- write the manifest ------------------------------------------------
-    out = "# stmutate manifest v1, written by mutgen 0.1.2 on " + c("current_date") + " " + c("current_time")
+    out = "# stmutate manifest v1, written by mutgen 0.1.5 on " + c("current_date") + " " + c("current_time")
     out = out \ ("# files: " + _mg_join(files, " ") + "; folder: " + dir)
     out = out \ "# status: empty = run; equivalent / skip / tolerated / dead = not run; gap = known test gap, still run"
     out = out \ ("# AI-proposed mutants: op AI..., id 1000 and up; col = find replaces the first match of orig on that line; " + char(92) + "n in repl starts a new line")

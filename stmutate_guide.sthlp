@@ -193,7 +193,8 @@ Every mutant gets one of these results:
 {p2col:{cmd:killed-assert}}a test failed an {cmd:assert} (rc 9): the best kind of kill{p_end}
 {p2col:{cmd:killed-error}}a test stopped with another error; a kill, but a weak one: the bug crashed something rather
 than giving a wrong answer that a test caught{p_end}
-{p2col:{cmd:killed-timeout}}it ran too long (often an endless loop); counted as killed, but check it{p_end}
+{p2col:{cmd:killed-timeout}}it ran too long, also when run again alone (often an endless loop); counted as killed, but
+check it{p_end}
 {p2col:{cmd:survived}}every test passed: look at it (step 4){p_end}
 {p2col:{cmd:stillborn}}the mutated file does not even load; not counted{p_end}
 {p2col:{cmd:badpatch}}the manifest no longer matches the source (you edited the code): run {cmd:mutgen ..., replace}

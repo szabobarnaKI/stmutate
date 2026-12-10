@@ -1,4 +1,4 @@
-*! version 0.1.6  07dec2026
+*! version 0.1.12  10dec2026
 *! mutrun: run the mutants of a mutgen manifest against a test file, each in
 *!         its own batch Stata, and score the result (stmutate package)
 *! Stata 16+: Java only through javacall + stmutate.jar (no java: blocks)
@@ -11,17 +11,23 @@ program define mutrun, rclass
         SURVivors(string) SAVing(string) REPLACE MLIB(name)               ///
         MATAfiles(string) FAILglobal(name) POLL(integer 500) KEEP         ///
         noBASEline noHIDE DIRS(string asis) PROCessors(integer 1) MAXJobs(integer 0) WINdow(integer 20) ///
-        HISTory(string) LEARN(string) ]
+        HISTory(string) LEARN(string) CPUlog(string) ]
 
-    di as txt "mutrun 0.1.6 (stmutate)"
+    di as txt "mutrun 0.1.12 (stmutate)"
 
     * ---- checks -----------------------------------------------------------
     * jobs(): a number, or auto (the default; set after the jar reports
     * the processors, below)
     if inlist(`"`jobs'"', "", "auto") local jobs auto
     else {
+        * 0.1.12 (R9): two ifs. Stata does not short-circuit |, so the second
+        * condition was evaluated for jobs(abc) as a variable name: r(111), not 198
         capture confirm integer number `jobs'
-        if _rc | `jobs' < 1 {
+        if _rc {
+            di as err "jobs() must be auto or an integer of 1 or more"
+            exit 198
+        }
+        if `jobs' < 1 {
             di as err "jobs() must be auto or an integer of 1 or more"
             exit 198
         }
@@ -78,6 +84,11 @@ program define mutrun, rclass
     }
     if `"`saving'"' == "" local saving "mutrun_results.tsv"
     mata: st_local("saving", _mr_abs(st_local("saving"), st_local("dir")))
+    * CPU log (0.1.7): one row per job about 1-2 s after its start, plus
+    * one per change of jobs; default <results>_cpu.tsv; cpulog(none) = off
+    if `"`cpulog'"' == "" local cpulog = regexr(`"`saving'"', "[.]tsv$", "") + "_cpu.tsv"
+    if `"`cpulog'"' == "none" local cpulog ""
+    else mata: st_local("cpulog", _mr_abs(st_local("cpulog"), st_local("dir")))
     capture confirm file `"`saving'"'
     if !_rc & "`replace'" == "" & `"`learn'"' == "" {
         di as err `"`saving' already exists; use replace"'
@@ -166,7 +177,9 @@ program define mutrun, rclass
         * so a plain "load < 70% -> more jobs" rule always climbed to the top.
         * Now: jobs go down when OTHER programs need the CPU and back up to
         * maxjobs() when they stop.
-        if `maxjobs' < 1 local maxjobs `jobs'
+        * 0.1.10: default cap = the logical processors (the 85% rule on the
+        * expected total load decides how far it really goes); maxjobs() overrides
+        if `maxjobs' < 1 local maxjobs = max(`jobs', `ncpu')
         if `maxjobs' < `jobs' local maxjobs `jobs'
         local jobsrc "`jobsrc'; adaptive 1-`maxjobs' by the CPU load of other programs, at most one change per `window' s"
     }
@@ -199,7 +212,8 @@ program define mutrun, rclass
     if !`apok' di as err "mutrun: the adopath differs from the start (see above)"
     foreach s in n killed killed_assert killed_error killed_unknown        ///
         killed_timeout survived stillborn badpatch noresult skipped        ///
-        cov_reached cov_unreached base_sec timeout_sec {
+        cov_reached cov_unreached base_sec timeout_sec timeout_rerun       ///
+        timeout_unconfirmed {
         return scalar `s' = `mro_`s''
     }
     return scalar score        = `mro_score'
@@ -220,6 +234,7 @@ program define mutrun, rclass
         return local history `"`history'"'
     }
     return local saving     `"`saving'"'
+    return local cpulog     `"`cpulog'"'
     return local manifest   `"`using'"'
 end
 
@@ -252,8 +267,10 @@ struct _mr_cfg {
     string rowvector matafiles
     real scalar jobs, pollms, procs, adapt, jmin, jmax, window
     real colvector lvlsec, lvldone
-    real scalar nchange, tbjobs, ncl
-    string scalar partial, phead
+    real scalar nchange, tbjobs, ncl, meas, ndown, pj, expt, ldhi, pjhi
+    string scalar top
+    string scalar partial, phead, cpulog
+    real scalar tc0
     string matrix M
     string scalar hist
     string matrix H
@@ -620,6 +637,9 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
     real scalar n, nxt, nrun, ndone, i, k, rc
     real colvector w, hid
     real scalar adapt, tlast, twin, dwin, now, ld, dt, L, jnew, tchg, a, nfin, tau
+    real scalar Sb, sh, ldr, ttick, bm
+    real rowvector st
+    real colvector tst, smp
 
     n = rows(jid)
     R = J(n, 8, "")
@@ -638,6 +658,10 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
     tau = 15
     dt = .
     dwin = 0
+    Sb = .
+    ttick = .
+    tst = J(n, 1, .)
+    smp = J(n, 1, 0)
     while (ndone < n) {
         while (nrun < C.jobs & nxt <= n) {
             msg = _mr_prep(C, jid[nxt], ridx[nxt])
@@ -662,6 +686,8 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
                 nxt++
                 continue
             }
+            tst[nxt] = now
+            smp[nxt] = (C.cpulog == "")
             nrun++
             nxt++
         }
@@ -670,27 +696,49 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
         rc = _stata("javacall MutLaunch poll, jars(stmutate.jar)", 1)
         if (rc) exit(rc)
         D = _mr_split(st_local("mr_done"), ";")
+        // clock and CPU load at every poll (0.1.7: also without jobs(auto),
+        // for the CPU log)
+        now = strtoreal(st_local("mr_now")) / 1000
+        if (C.tc0 >= . & now < .) C.tc0 = now
+        dt = (tlast < . & now < . ? now - tlast : .)
         if (adapt) {
-            now = strtoreal(st_local("mr_now")) / 1000
-            if (tlast < . & now < .) {
-                dt = now - tlast
-                C.lvlsec[C.jobs] = C.lvlsec[C.jobs] + dt
-            }
+            if (dt < .) C.lvlsec[C.jobs] = C.lvlsec[C.jobs] + dt
             if (twin >= .) twin = now
             if (tchg >= .) tchg = now
-            // smoothed CPU load: exponential moving average of the poll
-            // samples with a time constant of tau seconds, so the dip when
-            // one job ends and the next starts does not count as idle
-            ld = strtoreal(st_local("mr_cpuload"))
-            if (ld < . & ld >= 0) {
-                if (L >= .) L = ld
-                else {
-                    a = (dt < . & dt > 0 ? 1 - exp(-dt / tau) : 1)
-                    L = L + a * (ld - L)
-                }
-            }
-            tlast = now
         }
+        // smoothed CPU load: exponential moving average of the poll
+        // samples with a time constant of tau seconds, so the dip when
+        // one job ends and the next starts does not count as idle.
+        // 0.1.7: the share of the batch Statas is smoothed the same way
+        // (Sb); before, the smoothed load was compared with the jobs running
+        // at the decision, i.e. just after one had ended, so the load of the
+        // job that had ended still counted as other programs (one job's
+        // share, 8.3% on 12 logical processors). With true other load ~3%
+        // that gave ~11% > the 10% needed to add a job, at every level: jobs
+        // could only go down (stpaf wave 1, 2026-12-09: stuck at 1 job for
+        // over an hour, Task Manager 11%).
+        a = (dt < . & dt > 0 ? 1 - exp(-dt / tau) : 1)
+        sh = min((1, nrun * max((1, C.procs)) / C.ncl))
+        // 0.1.8: where the Java runtime can tell (Java 9+, Stata 17+), the
+        // batch share is MEASURED: CPU time of the process trees of the
+        // running jobs since the previous poll / (elapsed x logical
+        // processors); otherwise (Java 8, first poll) the estimate above.
+        bm = strtoreal(st_local("mr_batchcpu"))
+        C.meas = (bm < . & bm >= 0)
+        if (C.meas) sh = bm
+        Sb = (Sb >= . ? sh : Sb + a * (sh - Sb))
+        // 0.1.10: smoothed CPU share of ONE batch job (of all logical
+        // processors), for the expected total load of one more job
+        if (nrun > 0) C.pj = (C.pj >= . ? sh / nrun : C.pj + a * (sh / nrun - C.pj))
+        C.top = st_local("mr_topother")
+        ldr = strtoreal(st_local("mr_cpuload"))
+        if (ldr < . & ldr >= 0) L = (L >= . ? ldr : L + a * (ldr - L))
+        // 0.1.11: highest smoothed values since the last change; the expected
+        // load uses them, because the smoothed values lag behind a rising load
+        // (0.1.10 predicted 77% for the 8th job, the load became 85-90%)
+        if (C.pj < .) C.pjhi = (C.pjhi >= . ? C.pj : max((C.pjhi, C.pj)))
+        if (L < . & Sb < .) C.ldhi = (C.ldhi >= . ? L - Sb : max((C.ldhi, L - Sb)))
+        tlast = now
         nfin = 0
         for (i=1; i<=cols(D); i++) {
             if (D[i] == "") continue
@@ -718,6 +766,7 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
                     st_local("mr_jobdir", C.root + "/" + jid[k])
                     st_local("mr_timeout", strofreal(_mr_tlim(C, tlimit)))
                     rc = _stata("javacall MutLaunch start, jars(stmutate.jar)", 1)
+                    tst[k] = now
                     if (!rc && st_local("mr_rc") == "0") continue
                 }
                 R[k, 1] = _mr_classify(res)
@@ -744,8 +793,31 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
                 if (C.ord[ridx[k]] != "") what = what + " [first " + tokens(C.ord[ridx[k]])[1] + ", " + C.ohow[ridx[k]] + "]"
             }
             printf("{txt}  [%g/%g] %s -> {res}%s{txt} (%s s)\n", ndone, n, what, R[k, 1], R[k, 2])
+            // CPU log: end row (status and seconds of the job; nrun is after it)
+            if (C.cpulog != "" & now < .) _mr_cpurow(C, _mr_cpuline(C, "end", jid[k], R[k, 1], now, strtoreal(R[k, 2]), nrun, ldr, L, sh, Sb))
             if (ridx[k] > 0 & C.partial != "") _mr_partial(C, ridx[k], R[k, .])
             displayflush()
+        }
+        // ---- CPU log: each running job once, at the first poll at least 1 s
+        // after its start (poll() every 0.5 s by default: 1-1.5 s) -------
+        if (C.cpulog != "" & now < .) {
+            for (k=1; k<nxt; k++) {
+                if (smp[k] | R[k, 1] != "") continue
+                if (tst[k] >= .) tst[k] = now - C.pollms / 1000
+                if (now - tst[k] < 1) continue
+                smp[k] = 1
+                what = jid[k]
+                if (ridx[k] > 0) what = C.M[ridx[k], C.cop] + " " + C.M[ridx[k], C.cfile] + ":" + C.M[ridx[k], C.cline]
+                _mr_cpurow(C, _mr_cpuline(C, "start", jid[k], what, now, now - tst[k], nrun, ldr, L, sh, Sb))
+            }
+        }
+        // CPU log: a tick row every 5 s (CPU, jobs running, jobs targeted), so
+        // idle slots, waits and the tail of the run can be read from the log
+        if (C.cpulog != "" & now < .) {
+            if (ttick >= . | now - ttick >= 5) {
+                _mr_cpurow(C, _mr_cpuline(C, "tick", "", (nxt <= n ? "queue " + strofreal(n - nxt + 1) : "tail"), now, ., nrun, ldr, L, sh, Sb))
+                ttick = now
+            }
         }
         // ---- adapt jobs: decided at each finished mutant ------------------
         // Smoothed system CPU load (all processes) minus the share of the
@@ -757,15 +829,25 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
         // The rate per jobs level is logged (table at the end).
         if (adapt & nfin > 0 & now < . & tchg < . & L < . & nxt <= n) {
             if (now - tchg >= C.window) {
-                ld = L - min((1, nrun * max((1, C.procs)) / C.ncl))
+                ld = L - Sb
                 jnew = C.jobs
-                if (ld > 0.25 & C.jobs > C.jmin) jnew = C.jobs - 1
-                else if (ld < 0.10 & C.jobs < C.jmax) jnew = C.jobs + 1
+                // 0.1.9: down above 40% (two decisions in a row), up below
+                // 30%; the 25%/10% of 0.1.8 sat on a steady ~18% baseline
+                // (system load with no batch job running was 20%), so the
+                // count could only ratchet down. ld never goes below 0 in the rule.
+                st = _mr_step(ld, C.jobs, C.jmin, C.jmax, C.pj, C.ndown, C.ldhi, C.pjhi)
+                jnew = st[1]
+                C.ndown = st[2]
+                C.expt = st[3]
+                if (jnew != C.jobs) C.ndown = 0
+                C.ldhi = .
+                C.pjhi = .
                 if (jnew != C.jobs) {
                     printf("{txt}  (jobs %g -> %g: CPU %g%%, other programs %g%% (smoothed); %g done in %g s since last change = %4.1f per minute)\n",
                         C.jobs, jnew, round(100 * L), round(100 * max((0, ld))), dwin, round(now - twin),
                         (now > twin ? 60 * dwin / (now - twin) : 0))
                     C.nchange = C.nchange + 1
+                    if (C.cpulog != "") _mr_cpurow(C, _mr_cpuline(C, "jobs", "", strofreal(C.jobs) + " -> " + strofreal(jnew), now, ., nrun, ldr, L, sh, Sb))
                     C.jobs = jnew
                     tchg = now
                     twin = now
@@ -775,6 +857,56 @@ string matrix _mr_sched(struct _mr_cfg scalar C, string colvector jid,
         }
     }
     return(R)
+}
+
+// CPU log (0.1.7): append one line
+void _mr_cpurow(struct _mr_cfg scalar C, string scalar line)
+{
+    real scalar fh
+
+    fh = fopen(C.cpulog, (fileexists(C.cpulog) ? "a" : "w"))
+    fput(fh, line)
+    fclose(fh)
+}
+
+// 0.1.9/0.1.10/0.1.11 step rule of jobs(auto). ld = other programs' smoothed load
+// (0-1), pj = smoothed CPU share of one batch job, ndown = consecutive
+// decisions above the down-limit. Returns (new jobs, new ndown, expected
+// total load with one more job or missing).
+//   down: other programs > 40% on two decisions in a row, above jmin
+//   up:   expected = max(ld,0) + (jobs+1) x pj <= 85%, other programs < 35%
+//         (under the down-limit, so an up-step cannot be followed by a
+//         down-step for the same load), below jmax
+real rowvector _mr_step(real scalar ld, real scalar jobs, real scalar jmin,
+    real scalar jmax, real scalar pj, real scalar ndown, real scalar ldhi,
+    real scalar pjhi)
+{
+    real scalar jnew, expt, ldx, pjx
+
+    jnew = jobs
+    ndown = (ld > 0.40 ? ndown + 1 : 0)
+    // 0.1.11: expected load from the highest values since the last change
+    ldx = max((0, ld, (ldhi < . ? ldhi : 0)))
+    pjx = (pj < . ? max((pj, (pjhi < . ? pjhi : 0))) : .)
+    expt = (pjx < . ? ldx + (jobs + 1) * pjx : .)
+    if (ndown >= 2 & jobs > jmin) jnew = jobs - 1
+    else if (expt < . & expt <= 0.85 & ld < 0.35 & jobs < jmax) jnew = jobs + 1
+    if (jnew != jobs) ndown = 0
+    return((jnew, ndown, expt))
+}
+
+string scalar _mr_cpuline(struct _mr_cfg scalar C, string scalar ev,
+    string scalar job, string scalar what, real scalar now, real scalar age,
+    real scalar nrun, real scalar ldr, real scalar L, real scalar sh,
+    real scalar Sb)
+{
+    string scalar T
+
+    T = char(9)
+    return(ev + T + job + T + _mr_tsvfield(what) + T + strofreal(now - C.tc0, "%9.1f") + T
+        + (age < . ? strofreal(age, "%5.2f") : "") + T + strofreal(C.jobs) + T + strofreal(nrun) + T
+        + strofreal(ldr, "%6.3f") + T + strofreal(L, "%6.3f") + T + strofreal(sh, "%6.3f") + T
+        + strofreal(Sb, "%6.3f") + T + strofreal(L - Sb, "%6.3f") + T + strofreal(C.expt, "%6.3f") + T + (C.meas ? "meas" : "est") + T + C.top)
 }
 
 // partial results (0.1.4): one line per finished mutant, in the format of
@@ -1265,14 +1397,14 @@ void _mr_learn()
 void _mr_run()
 {
     struct _mr_cfg scalar C
-    string matrix B, R, S
+    string matrix B, R, S, R2
     string rowvector H, SH, onl, ops
     string colvector jid, out, st
     string scalar surv, statcol, s, g, line, survlist, unrlist
-    real colvector sel, idx, pq
+    real colvector sel, idx, pq, tr
     real scalar i, k, n, nobase, tbase, tlimit, tmult, tmin, tbmax, csurv, cid2
     real scalar nk, nka, nke, nku, nkt, ns, nsb, nbp, nnr, nskip, ncr, ncu, snt, tkt
-    real scalar score, ashare, iscov, jused
+    real scalar score, ashare, iscov, jused, ntr, ntu
     string scalar rates, vlist
     string rowvector hk
     real scalar nvl, nvs, ln, j
@@ -1284,17 +1416,37 @@ void _mr_run()
     C.pollms = strtoreal(st_local("poll"))
     C.procs = strtoreal(st_local("processors"))
     C.adapt = (st_local("mr_adapt") == "1")
+    // 0.1.9: floor of 2 jobs where there are 8+ logical processors (the
+    // stpaf run stepped down to 1 on a ~18% other-programs baseline)
     C.jmin = 1
+    C.ndown = 0
+    C.pj = .
+    C.expt = .
+    C.ldhi = .
+    C.pjhi = .
+    C.top = ""
     C.jmax = strtoreal(st_local("maxjobs"))
     C.window = strtoreal(st_local("window"))
     C.lvlsec = J(max((C.jmax, C.jobs)), 1, 0)
     C.lvldone = J(max((C.jmax, C.jobs)), 1, 0)
     C.nchange = 0
+    if (C.adapt) {
+        C.ncl = strtoreal(st_local("mr_cpus"))
+        if (C.ncl < . & C.ncl >= 8 & C.jmax >= 2) C.jmin = 2
+    }
     // logical processors (for the share of the batch Statas in the load)
+    C.meas = 0
     C.ncl = strtoreal(st_local("mr_cpus"))
     if (C.ncl >= . | C.ncl < 1) C.ncl = strtoreal(st_local("ncpu"))
     if (C.ncl >= . | C.ncl < 1) C.ncl = 1
     C.partial = ""
+    C.cpulog = st_local("cpulog")
+    C.tc0 = .
+    if (C.cpulog != "") {
+        if (fileexists(C.cpulog)) unlink(C.cpulog)
+        _mr_cpurow(C, ("# mutrun 0.1.12 CPU log, " + c("current_date") + " " + c("current_time") + "; manifest " + st_local("using") + "; " + strofreal(C.ncl) + " logical processors, processors(" + strofreal(C.procs) + ") per job; cpu = system load 0-1 (all programs), -1 = not reported"))
+        _mr_cpurow(C, "event" + char(9) + "job" + char(9) + "what" + char(9) + "t" + char(9) + "age" + char(9) + "jobs" + char(9) + "nrun" + char(9) + "cpu" + char(9) + "cpu_smooth" + char(9) + "batch" + char(9) + "batch_smooth" + char(9) + "other" + char(9) + "expected" + char(9) + "src" + char(9) + "top_other_procs")
+    }
     C.hist = st_local("history")
     C.ctxc = asarray_create()
     C.mlib = st_local("mlib")
@@ -1448,7 +1600,7 @@ void _mr_run()
     // ---- mutants ---------------------------------------------------------
     printf("\n{txt}Mutants: %g, %g at a time\n", rows(idx), C.jobs)
     C.partial = regexr(st_local("saving"), "\.tsv$", "") + "_partial.tsv"
-    C.phead = "# mutrun 0.1.6 partial results (stopped run), " + c("current_date") + " " + c("current_time") + "; manifest " + st_local("using")
+    C.phead = "# mutrun 0.1.12 partial results (stopped run), " + c("current_date") + " " + c("current_time") + "; manifest " + st_local("using")
     if (fileexists(C.partial)) unlink(C.partial)
     printf("{txt}(each result is also written to %s while the run lasts)\n", C.partial)
     jid = J(rows(idx), 1, "")
@@ -1484,13 +1636,48 @@ void _mr_run()
     st_local("mro_jobs_final", strofreal(C.jobs))
     st_local("mro_jobs_max", strofreal(max((jused, C.jobs))))
 
+    // ---- timeout rerun (0.1.12, R5) --------------------------------------
+    // A mutant that hits the time limit is not yet a kill: when other programs
+    // load the machine, an honest mutant can exceed the limit. Each
+    // killed-timeout is run once more, alone (one batch Stata at a time, the
+    // unscaled limit). Still a timeout: confirmed, stays killed-timeout. Any
+    // other result replaces the timeout (killed-assert, survived, ...).
+    ntr = 0
+    ntu = 0
+    tr = selectindex(R[., 1] :== "killed-timeout")
+    if (length(tr)) {
+        ntr = length(tr)
+        printf("\n{txt}Timeouts: %g mutant(s) hit the time limit (%g s). Rerunning each once, alone (jobs(1)), to confirm.\n", ntr, tlimit)
+        for (i=1; i<=ntr; i++) {
+            s = C.root + "/" + jid[tr[i]] + "/result.txt"
+            if (fileexists(s)) unlink(s)
+        }
+        C.jobs = 1
+        C.adapt = 0
+        R2 = _mr_sched(C, jid[tr], idx[tr], tlimit)
+        for (i=1; i<=ntr; i++) {
+            k = tr[i]
+            if (R2[i, 1] == "killed-timeout") {
+                R[k, 5] = "timeout confirmed by a rerun at jobs(1)"
+            }
+            else {
+                ntu++
+                R[k, .] = R2[i, .]
+                R[k, 5] = "first run: timeout; rerun at jobs(1): " + R2[i, 1]
+            }
+        }
+        printf("{txt}Timeout rerun: %g confirmed, %g not confirmed (they finished within the limit when run alone).\n", ntr - ntu, ntu)
+    }
+    st_local("mro_timeout_rerun", strofreal(ntr))
+    st_local("mro_timeout_unconfirmed", strofreal(ntu))
+
     // ---- score -----------------------------------------------------------
     nk = 0; nka = 0; nke = 0; nku = 0; nkt = 0; ns = 0
     nsb = 0; nbp = 0; nnr = 0; ncr = 0; ncu = 0
     survlist = ""
     unrlist = ""
     out = "id" + char(9) + "file" + char(9) + "line" + char(9) + "op" + char(9) + "orig" + char(9) + "repl" + char(9) + "status" + char(9) + "seconds" + char(9) + "fails" + char(9) + "rcs" + char(9) + "detail"
-    out = ("# mutrun 0.1.6 results, " + c("current_date") + " " + c("current_time") + "; manifest " + st_local("using") + "; time limit " + strofreal(tlimit) + " s") \ out
+    out = ("# mutrun 0.1.12 results, " + c("current_date") + " " + c("current_time") + "; manifest " + st_local("using") + "; time limit " + strofreal(tlimit) + " s") \ out
     for (i=1; i<=rows(idx); i++) {
         k = idx[i]
         iscov = (C.M[k, C.cop] == "COV")
@@ -1566,7 +1753,8 @@ void _mr_run()
     }
     printf("{txt}{hline 72}\n")
     if (score < .) printf("{txt}Mutation score: {res}%5.1f%%{txt} killed (excluding COV probes, stillborn and not-applied mutants)\n", score)
-    if (tkt) printf("{txt}Timeouts: %g (time limit %g s, scaled with jobs); score without them: %5.1f%%. Rerun them with survivors() to confirm.\n", tkt, tlimit, snt)
+    if (tkt) printf("{txt}Timeouts: %g confirmed by a rerun at jobs(1) (time limit %g s); score without them: %5.1f%%.\n", tkt, tlimit, snt)
+    if (ntu) printf("{txt}%g more timed out in the first run but not when rerun alone: counted by their rerun result.\n", ntu)
     if (ashare < .) printf("{txt}Assertion share: {res}%5.1f%%{txt} of the kills came from a failed assertion (rc 9)\n", ashare)
     if (nbp) printf("{err}%g mutants could not be applied (source changed?): rerun mutgen\n", nbp)
     if (nnr) printf("{err}%g mutants gave no result (Stata did not start or did not finish the wrapper)\n", nnr)

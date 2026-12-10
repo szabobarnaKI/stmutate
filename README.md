@@ -1,51 +1,74 @@
-# stmutate: mutation testing for Stata and Mata commands
+# stmutate
 
-A mutant is your command with one small, deliberate bug. If your tests fail,
-the mutant is killed; if they still pass, there is a bug your tests cannot
-see. stmutate makes the mutants, runs your test do-file against each one in
-its own batch Stata, and scores the tests.
+Mutation testing for Stata and Mata commands.
 
 | Command | What it does |
 |---|---|
-| `mutgen` | writes a manifest of mutants for a command's `.ado`/`.mata` files (comparisons, missing values, the estimation sample, sort order, weights, stored results, error checks, Mata matrix code, ...), plus coverage probes |
-| `mutrun` | runs the baseline twice, then every mutant in parallel batch Statas with a time limit; kill history, known-equivalent verdicts |
-| `mutdata` | runs the command on broken copies of its data (missing and extended missing values, strings, empty data, shuffled rows) and checks its contract |
+| `mutgen` | writes a manifest of mutants (one deliberate bug each) for a command's `.ado`/`.mata` files, plus coverage probes; on request (`lint16`, `lintonly`) lints for features newer than Stata 16, and for weak error tests |
+| `mutrun` | runs the baseline twice and then every mutant in its own batch Stata (parallel, with a time limit), scores the tests, writes a results file |
+| `mutdata` | runs the command on broken copies of its test data (one `.` or `.a`, an all-missing or string variable, 0 or 1 observations, a constant or huge value, shuffled rows) and checks the contract: same result as dropping the rows, a clean error, or the same result in any row order |
+
+Requires Stata 16 or later. Java runs only through `javacall` and
+`stmutate.jar` (Java 8 bytecode), so the same code path runs on Stata 16 to
+19. Stata 16 support is assumed, not confirmed; reports from Stata 16 users are welcome.
 
 ## Install
 
 ```stata
 net install stmutate, from("https://raw.githubusercontent.com/szabobarnaKI/stmutate/main/") replace
+net get stmutate, from("https://raw.githubusercontent.com/szabobarnaKI/stmutate/main/")   // optional: tutorial files
 help stmutate_guide
 ```
 
-Optional tutorial files (the test file of the toy command `mutdemo`, and a
-prompt for an AI reviewer that proposes mutants), copied to the working directory:
+`help stmutate_guide` is the walkthrough of mutation testing. `net get` copies the tutorial files
+(`mutdemo.ado`, `test_mutdemo.do`, `mutant_prompt.md`) to the current folder.
+
+## One round
 
 ```stata
-net get stmutate, from("https://raw.githubusercontent.com/szabobarnaKI/stmutate/main/")
+* run_mycmd_mut.do
+cd "C:/work/mycmd"                       // folder with mycmd.ado and test_mycmd.do
+log using mycmd_mut.log, text replace name(mlog)
+mutgen mycmd*.ado, saving(mycmd_mutants.tsv) replace testlint(test_mycmd.do)
+mutrun using mycmd_mutants.tsv, test(test_mycmd.do) jobs(4) replace
+log close mlog
 ```
 
-On Windows, type `discard` (or restart Stata) before reinstalling: Stata keeps
-`stmutate.jar` locked once `mutrun` has used it.
+Then classify each survivor (test gap, equivalent, dead code, tolerated), write the
+missing tests, set the status of equivalent mutants in the manifest, and rerun only
+the survivors:
 
-## Getting started
+```stata
+mutrun using mycmd_mutants.tsv, test(test_mycmd.do) survivors(mutrun_results.tsv) nobaseline saving(rerun.tsv) replace
+```
 
-`help stmutate_guide` is a step-by-step walkthrough: a 10-minute tutorial on
-`mutdemo`, preparing a test file, generating and running mutants, reading the
-results, judging survivors (gap, equivalent, tolerated, dead), survivor
-reruns, the kill history, light tests, data fuzzing, and a worked example.
+Hand-written mutants: `mutant_prompt.md` is a prompt for a fresh AI reviewer
+that proposes plausible bugs against the help file, as manifest rows with ids
+1000 and up. `mutgen ..., replace` keeps them.
 
-## Requirements
+## Files
 
-Stata 16 or later. Java runs only through `javacall` and `stmutate.jar`
-(Java 8 bytecode; source in `jar/MutLaunch.java`). Developed and tested on
-Stata 19; Stata 16 support is assumed, not confirmed. Check that your Stata
-licence allows several Stata processes at the same time before using
-`mutrun, jobs()` above 1.
+- `mutgen.ado`, `mutrun.ado`, `mutdata.ado`, help files, `stmutate.sthlp`, `stmutate_guide.sthlp` (walkthrough)
+- `mutrun_wrap.do`: what each batch Stata runs
+- `stmutate.jar`, source `jar/MutLaunch.java`
+- `mutdemo.ado` (toy command), `test_mutdemo.do`, `mutant_prompt.md`: tutorial files, via `net get`
 
-## Author
+## AI disclosure
 
-Barna Szabó-Söderberg, Karolinska Institutet.
+Developed using substantial work from Claude AI (Anthropic), with human supervision.
 
-Developed using substantial work from Claude AI (Anthropic), with human
-supervision.
+## Workflow rules
+
+- A surviving mutant gets a new test, not a code change, unless a test shows
+  that the code breaks its help file.
+- Weaknesses found go to `ado/<cmd>/revision_backlog.md`, processed when the
+  command is revised.
+- After a series of mutation rounds, the new tests also go into the
+  command's cscript certification script (`<cmd>_cert.do`), one check per
+  weakness (Barna, 2026-12-07).
+- A command that calls another of your ados (docx -> docxlabel): list both
+  files in mutgen (`mutgen docx.ado "C:/.../docxlabel/docxlabel.ado", ...`)
+  to mutate both; each mutant changes one file. If the helper lives in
+  another folder, give it to mutrun in `dirs()`, so the batch Statas load the
+  development copy, not an installed one. If the helper is a documented
+  command of its own, also mutation-test it against its own test file.
